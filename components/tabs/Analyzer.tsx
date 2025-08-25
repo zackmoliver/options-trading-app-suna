@@ -1,361 +1,444 @@
 'use client';
 
-import { useState } from 'react';
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
+import { useEffect, useMemo, useState } from 'react';
+import { listen } from '@tauri-apps/api/event';
 import { Button } from '@/components/ui/button';
+import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
-import { Badge } from '@/components/ui/badge';
-import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
-import { 
-  Calculator, 
-  TrendingUp, 
-  TrendingDown, 
-  Target,
-  AlertCircle,
-  Info,
-  DollarSign,
-  Percent
-} from 'lucide-react';
-import { LineChart, Line, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer, ReferenceLine } from 'recharts';
+import { DollarSign, TrendingUp, AlertTriangle } from 'lucide-react';
 
-interface AnalysisState {
-  symbol: string;
-  strategy: string;
-  currentPrice: number;
-  strike1: number;
-  strike2: number;
-  premium1: number;
-  premium2: number;
-  quantity: number;
-  daysToExpiration: number;
+type StrategyKind =
+  | 'Long Call'
+  | 'Long Put'
+  | 'Bull Call Spread'
+  | 'Bear Put Spread'
+  | 'Iron Condor'
+  | 'Long Straddle';
+
+const money2 = (n: number) =>
+  n.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+
+function clamp(n: number, lo: number, hi: number) {
+  return Math.min(hi, Math.max(lo, n));
+}
+
+// Pick a “nice” step such as 0.25 / 0.5 / 1 / 2 / 2.5 / 5 / 10 * 10^k
+function niceStep(raw: number) {
+  if (!isFinite(raw) || raw <= 0) return 1;
+  const base = Math.pow(10, Math.floor(Math.log10(raw)));
+  const cands = [1, 2, 2.5, 5, 10].map((c) => c * base);
+  // If raw is smaller than base, 0.5 and 0.25 naturally appear as base is 0.1, etc.
+  let best = cands[0];
+  for (const c of cands) if (Math.abs(c - raw) < Math.abs(best - raw)) best = c;
+  return best;
+}
+
+// Simple demo payoff models at expiration
+function payoffAtExpiration(
+  strategy: StrategyKind,
+  S: number,
+  K: number,
+  prem: number,
+  qty: number
+): number {
+  const q = Math.max(1, Math.floor(qty));
+  const mult = 100 * q;
+
+  switch (strategy) {
+    case 'Long Call': {
+      const intrinsic = Math.max(0, S - K);
+      return (intrinsic - prem) * mult;
+    }
+    case 'Long Put': {
+      const intrinsic = Math.max(0, K - S);
+      return (intrinsic - prem) * mult;
+    }
+    case 'Bull Call Spread': {
+      const k2 = K + 10;
+      const long = Math.max(0, S - K);
+      const short = Math.max(0, S - k2);
+      const netPrem = prem - 2.1;
+      return ((long - short) - netPrem) * mult;
+    }
+    case 'Bear Put Spread': {
+      const k2 = K - 10;
+      const long = Math.max(0, k2 - S);
+      const short = Math.max(0, K - S);
+      const netPrem = prem - 2.1;
+      return ((long - short) - netPrem) * mult;
+    }
+    case 'Iron Condor': {
+      const kPutShort = K - 10;
+      const kPutLong = K - 15;
+      const kCallShort = K + 10;
+      const kCallLong = K + 15;
+      const credit = 2.5; // per share credit
+      let loss = 0;
+      if (S < kPutLong) loss = (kPutShort - S);
+      else if (S > kCallLong) loss = (S - kCallShort);
+      return (credit - loss) * mult;
+    }
+    case 'Long Straddle': {
+      const call = Math.max(0, S - K);
+      const put = Math.max(0, K - S);
+      return (call + put - prem * 2) * mult;
+    }
+    default:
+      return 0;
+  }
 }
 
 export default function Analyzer() {
-  const [analysis, setAnalysis] = useState<AnalysisState>({
-    symbol: 'AAPL',
-    strategy: 'long_call',
-    currentPrice: 185.35,
-    strike1: 190,
-    strike2: 200,
-    premium1: 3.50,
-    premium2: 1.25,
-    quantity: 1,
-    daysToExpiration: 30
-  });
+  // inputs
+  const [symbol, setSymbol] = useState('AAPL');
+  const [strategy, setStrategy] = useState<StrategyKind>('Long Call');
+  const [strike, setStrike] = useState(185);
+  const [premium, setPremium] = useState(3.5);
+  const [qty, setQty] = useState(1);
+  const [days, setDays] = useState(30);
 
-  // Generate payoff data
-  const generatePayoffData = () => {
-    const data = [];
-    const minPrice = analysis.currentPrice * 0.8;
-    const maxPrice = analysis.currentPrice * 1.2;
-    const step = (maxPrice - minPrice) / 50;
+  // live drift
+  const [live, setLive] = useState(true);
+  const [price, setPrice] = useState(185);
 
-    for (let price = minPrice; price <= maxPrice; price += step) {
-      let payoff = 0;
-      
-      switch (analysis.strategy) {
-        case 'long_call':
-          payoff = Math.max(price - analysis.strike1, 0) - analysis.premium1;
-          break;
-        case 'long_put':
-          payoff = Math.max(analysis.strike1 - price, 0) - analysis.premium1;
-          break;
-        case 'bull_call_spread':
-          payoff = Math.max(price - analysis.strike1, 0) - Math.max(price - analysis.strike2, 0) - (analysis.premium1 - analysis.premium2);
-          break;
-        case 'iron_condor':
-          const callSpread = Math.max(price - analysis.strike1, 0) - Math.max(price - analysis.strike2, 0);
-          const putSpread = Math.max(analysis.strike1 - 10 - price, 0) - Math.max(analysis.strike2 - 10 - price, 0);
-          payoff = -callSpread - putSpread + (analysis.premium1 + analysis.premium2);
-          break;
-      }
-      
-      payoff *= analysis.quantity * 100; // Contract multiplier
-      
-      data.push({
-        price: Math.round(price * 100) / 100,
-        payoff: Math.round(payoff * 100) / 100
-      });
+  useEffect(() => {
+    let un: (() => void) | undefined;
+    listen('tick', () => {
+      if (!live) return;
+      setPrice((p) => clamp(p + (Math.random() - 0.5) * 0.6, 0.5, 5000));
+    }).then((u) => (un = u));
+    return () => un?.();
+  }, [live]);
+
+  // ----- X range & samples (±40% around live price) -----
+  const rangePct = 0.40;
+  const minP = Math.max(0.5, price * (1 - rangePct));
+  const maxP = price * (1 + rangePct);
+  // Sample density: ~2 samples per “nice” tick so curves stay smooth irrespective of price
+  const desiredXTicks = 7;
+  const rawStep = (maxP - minP) / desiredXTicks;
+  const xStep = niceStep(rawStep);
+  const samples = Math.max(120, Math.round(((maxP - minP) / xStep) * 16));
+
+  const points = useMemo(() => {
+    const xs: number[] = [];
+    const ys: number[] = [];
+    for (let i = 0; i <= samples; i++) {
+      const S = minP + (i * (maxP - minP)) / samples;
+      xs.push(S);
+      ys.push(payoffAtExpiration(strategy, S, strike, premium, qty));
     }
-    
-    return data;
+    // zero crossing for breakeven
+    let breakeven: number | null = null;
+    for (let i = 0; i < ys.length - 1; i++) {
+      if ((ys[i] <= 0 && ys[i + 1] >= 0) || (ys[i] >= 0 && ys[i + 1] <= 0)) {
+        const t = ys[i] / (ys[i] - ys[i + 1] || 1);
+        breakeven = xs[i] + t * (xs[i + 1] - xs[i]);
+        break;
+      }
+    }
+    return { xs, ys, breakeven };
+  }, [samples, minP, maxP, strategy, strike, premium, qty]);
+
+  // ----- chart dims -----
+  const W = 980, H = 380, PAD_L = 64, PAD_R = 24, PAD_T = 20, PAD_B = 44;
+
+  // y-range padded & “nice” tick step
+  const yMinRaw = Math.min(0, Math.min(...points.ys));
+  const yMaxRaw = Math.max(0, Math.max(...points.ys));
+  const padY = Math.max(1, (yMaxRaw - yMinRaw) * 0.08);
+  const yMin = yMinRaw - padY;
+  const yMax = yMaxRaw + padY;
+  const yStep = niceStep((yMax - yMin) / 6);
+
+  const xTo = (x: number) => PAD_L + ((x - minP) / (maxP - minP)) * (W - PAD_L - PAD_R);
+  const yTo = (y: number) => H - PAD_B - ((y - yMin) / (yMax - yMin || 1)) * (H - PAD_T - PAD_B);
+
+  // payoff path
+  const pathD = points.xs
+    .map((x, i) => `${i === 0 ? 'M' : 'L'} ${xTo(x)} ${yTo(points.ys[i])}`)
+    .join(' ');
+
+  // tick arrays aligned to “nice” steps
+  const xTicksVals: number[] = [];
+  {
+    const start = Math.ceil(minP / xStep) * xStep;
+    for (let v = start; v <= maxP + 1e-9; v += xStep) xTicksVals.push(+v.toFixed(10));
+  }
+  const yTicksVals: number[] = [];
+  {
+    const start = Math.ceil(yMin / yStep) * yStep;
+    for (let v = start; v <= yMax + 1e-9; v += yStep) yTicksVals.push(+v.toFixed(10));
+  }
+
+  // data markers roughly every half xStep (auto-scales with price)
+  const markerEvery = Math.max(1, Math.round((points.xs.length * (xStep / (maxP - minP))) * 0.5));
+
+  // metrics
+  const maxLoss = Math.max(0, -Math.min(...points.ys));
+  const maxProfit = Math.max(0, Math.max(...points.ys));
+
+  // hover tooltip
+  const [hover, setHover] = useState<{ s: number; pl: number } | null>(null);
+  const onMouseMove = (e: React.MouseEvent<SVGRectElement>) => {
+    const bbox = (e.target as SVGRectElement).getBoundingClientRect();
+    const mx = e.clientX - bbox.left;
+    const rx = mx - PAD_L;
+    const frac = clamp(rx / (W - PAD_L - PAD_R), 0, 1);
+    const s = minP + frac * (maxP - minP);
+    // nearest index
+    let idx = 0, best = Infinity;
+    for (let i = 0; i < points.xs.length; i++) {
+      const d = Math.abs(points.xs[i] - s);
+      if (d < best) { best = d; idx = i; }
+    }
+    setHover({ s: points.xs[idx], pl: points.ys[idx] });
   };
-
-  const payoffData = generatePayoffData();
-  const maxProfit = Math.max(...payoffData.map(d => d.payoff));
-  const maxLoss = Math.min(...payoffData.map(d => d.payoff));
-  const breakeven = payoffData.find(d => Math.abs(d.payoff) < 5)?.price || 0;
-
-  const strategies = [
-    { value: 'long_call', label: 'Long Call' },
-    { value: 'long_put', label: 'Long Put' },
-    { value: 'bull_call_spread', label: 'Bull Call Spread' },
-    { value: 'bear_put_spread', label: 'Bear Put Spread' },
-    { value: 'iron_condor', label: 'Iron Condor' },
-    { value: 'straddle', label: 'Long Straddle' },
-  ];
 
   return (
     <div className="space-y-6">
-      {/* Header */}
       <div className="flex items-center justify-between">
         <div>
           <h1 className="text-3xl font-bold text-foreground">Options Analyzer</h1>
-          <p className="text-muted-foreground">Analyze options strategies with real-time payoff diagrams</p>
+          <p className="text-muted-foreground">
+            Analyze options strategies with real-time payoff diagrams
+          </p>
         </div>
-        <Badge variant="outline" className="text-primary border-primary">
-          <Calculator className="w-3 h-3 mr-1" />
-          Live Analysis
-        </Badge>
+        <Button variant="outline" onClick={() => setLive((v) => !v)}>
+          {live ? 'Live Analysis: On' : 'Live Analysis: Off'}
+        </Button>
       </div>
 
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
-        {/* Strategy Configuration */}
-        <Card className="trading-card lg:col-span-1">
+        {/* Setup */}
+        <Card className="trading-card">
           <CardHeader>
-            <CardTitle className="text-foreground">Strategy Setup</CardTitle>
+            <CardTitle>Strategy Setup</CardTitle>
             <CardDescription>Configure your options strategy parameters</CardDescription>
           </CardHeader>
-          <CardContent className="space-y-4">
+          <CardContent className="space-y-3">
             <div className="space-y-2">
-              <Label htmlFor="symbol">Symbol</Label>
+              <Label>Symbol</Label>
               <Input
-                id="symbol"
-                value={analysis.symbol}
-                onChange={(e) => setAnalysis({...analysis, symbol: e.target.value.toUpperCase()})}
+                value={symbol}
+                onChange={(e) => setSymbol(e.target.value.toUpperCase())}
                 className="trading-input"
               />
             </div>
 
             <div className="space-y-2">
-              <Label htmlFor="strategy">Strategy</Label>
-              <Select value={analysis.strategy} onValueChange={(value) => setAnalysis({...analysis, strategy: value})}>
+              <Label>Strategy</Label>
+              <Select value={strategy} onValueChange={(v) => setStrategy(v as StrategyKind)}>
                 <SelectTrigger className="trading-input">
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
-                  {strategies.map((strategy) => (
-                    <SelectItem key={strategy.value} value={strategy.value}>
-                      {strategy.label}
+                  {[
+                    'Long Call',
+                    'Long Put',
+                    'Bull Call Spread',
+                    'Bear Put Spread',
+                    'Iron Condor',
+                    'Long Straddle',
+                  ].map((s) => (
+                    <SelectItem key={s} value={s}>
+                      {s}
                     </SelectItem>
                   ))}
                 </SelectContent>
               </Select>
             </div>
 
-            <div className="space-y-2">
-              <Label htmlFor="currentPrice">Current Price</Label>
-              <Input
-                id="currentPrice"
-                type="number"
-                step="0.01"
-                value={analysis.currentPrice}
-                onChange={(e) => setAnalysis({...analysis, currentPrice: parseFloat(e.target.value) || 0})}
-                className="trading-input"
-              />
-            </div>
-
             <div className="grid grid-cols-2 gap-2">
               <div className="space-y-2">
-                <Label htmlFor="strike1">Strike 1</Label>
+                <Label>Strike</Label>
                 <Input
-                  id="strike1"
                   type="number"
-                  step="0.50"
-                  value={analysis.strike1}
-                  onChange={(e) => setAnalysis({...analysis, strike1: parseFloat(e.target.value) || 0})}
+                  value={strike}
+                  onChange={(e) => setStrike(parseFloat(e.target.value || '0'))}
                   className="trading-input"
                 />
               </div>
               <div className="space-y-2">
-                <Label htmlFor="premium1">Premium 1</Label>
+                <Label>Premium</Label>
                 <Input
-                  id="premium1"
                   type="number"
                   step="0.01"
-                  value={analysis.premium1}
-                  onChange={(e) => setAnalysis({...analysis, premium1: parseFloat(e.target.value) || 0})}
+                  value={premium}
+                  onChange={(e) => setPremium(parseFloat(e.target.value || '0'))}
                   className="trading-input"
                 />
               </div>
             </div>
-
-            {(analysis.strategy.includes('spread') || analysis.strategy.includes('condor')) && (
-              <div className="grid grid-cols-2 gap-2">
-                <div className="space-y-2">
-                  <Label htmlFor="strike2">Strike 2</Label>
-                  <Input
-                    id="strike2"
-                    type="number"
-                    step="0.50"
-                    value={analysis.strike2}
-                    onChange={(e) => setAnalysis({...analysis, strike2: parseFloat(e.target.value) || 0})}
-                    className="trading-input"
-                  />
-                </div>
-                <div className="space-y-2">
-                  <Label htmlFor="premium2">Premium 2</Label>
-                  <Input
-                    id="premium2"
-                    type="number"
-                    step="0.01"
-                    value={analysis.premium2}
-                    onChange={(e) => setAnalysis({...analysis, premium2: parseFloat(e.target.value) || 0})}
-                    className="trading-input"
-                  />
-                </div>
-              </div>
-            )}
 
             <div className="grid grid-cols-2 gap-2">
               <div className="space-y-2">
-                <Label htmlFor="quantity">Quantity</Label>
+                <Label>Quantity</Label>
                 <Input
-                  id="quantity"
                   type="number"
-                  min="1"
-                  value={analysis.quantity}
-                  onChange={(e) => setAnalysis({...analysis, quantity: parseInt(e.target.value) || 1})}
+                  value={qty}
+                  onChange={(e) => setQty(parseInt(e.target.value || '1'))}
                   className="trading-input"
                 />
               </div>
               <div className="space-y-2">
-                <Label htmlFor="dte">Days to Exp.</Label>
+                <Label>Days to Exp.</Label>
                 <Input
-                  id="dte"
                   type="number"
-                  min="1"
-                  value={analysis.daysToExpiration}
-                  onChange={(e) => setAnalysis({...analysis, daysToExpiration: parseInt(e.target.value) || 1})}
+                  value={days}
+                  onChange={(e) => setDays(parseInt(e.target.value || '0'))}
                   className="trading-input"
                 />
               </div>
             </div>
-
-            <Button className="w-full trading-button-primary">
-              <Calculator className="w-4 h-4 mr-2" />
-              Analyze Strategy
-            </Button>
           </CardContent>
         </Card>
 
-        {/* Payoff Diagram and Analysis */}
-        <div className="lg:col-span-2 space-y-6">
-          {/* Key Metrics */}
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+        {/* Metrics + Chart */}
+        <div className="lg:col-span-2 space-y-4">
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
             <Card className="trading-card">
               <CardContent className="p-4">
                 <div className="flex items-center gap-2">
-                  <TrendingUp className="w-4 h-4 text-green-400" />
+                  <TrendingUp className="w-4 h-4 text-green-600" />
                   <span className="text-sm text-muted-foreground">Max Profit</span>
                 </div>
-                <div className="text-xl font-bold profit-text">
-                  {maxProfit === Infinity ? 'Unlimited' : `$${maxProfit.toLocaleString()}`}
+                <div className="text-xl font-bold text-foreground">
+                  ${money2(Math.max(0, Math.max(...points.ys)))}
                 </div>
               </CardContent>
             </Card>
-
             <Card className="trading-card">
               <CardContent className="p-4">
                 <div className="flex items-center gap-2">
-                  <TrendingDown className="w-4 h-4 text-red-400" />
+                  <AlertTriangle className="w-4 h-4 text-red-600" />
                   <span className="text-sm text-muted-foreground">Max Loss</span>
                 </div>
-                <div className="text-xl font-bold loss-text">
-                  ${Math.abs(maxLoss).toLocaleString()}
+                <div className="text-xl font-bold text-red-600">
+                  -${money2(Math.max(0, -Math.min(...points.ys)))}
                 </div>
               </CardContent>
             </Card>
-
             <Card className="trading-card">
               <CardContent className="p-4">
                 <div className="flex items-center gap-2">
-                  <Target className="w-4 h-4 text-primary" />
-                  <span className="text-sm text-muted-foreground">Breakeven</span>
+                  <DollarSign className="w-4 h-4 text-blue-600" />
+                  <span className="text-sm text-muted-foreground">Current Price</span>
                 </div>
                 <div className="text-xl font-bold text-foreground">
-                  ${breakeven.toFixed(2)}
+                  ${price.toFixed(2)}
                 </div>
               </CardContent>
             </Card>
           </div>
 
-          {/* Payoff Diagram */}
           <Card className="trading-card">
             <CardHeader>
-              <CardTitle className="text-foreground">Payoff Diagram</CardTitle>
+              <CardTitle>Payoff Diagram</CardTitle>
               <CardDescription>
-                Profit/Loss at expiration for {analysis.symbol} {strategies.find(s => s.value === analysis.strategy)?.label}
+                Profit/Loss at expiration for {symbol} {strategy}
               </CardDescription>
             </CardHeader>
             <CardContent>
-              <div className="h-80">
-                <ResponsiveContainer width="100%" height="100%">
-                  <LineChart data={payoffData}>
-                    <CartesianGrid strokeDasharray="3 3" stroke="var(--border-color)" />
-                    <XAxis 
-                      dataKey="price" 
-                      stroke="var(--text-muted)"
-                      fontSize={12}
-                      tickFormatter={(value) => `$${value}`}
-                    />
-                    <YAxis 
-                      stroke="var(--text-muted)"
-                      fontSize={12}
-                      tickFormatter={(value) => `$${value}`}
-                    />
-                    <Tooltip 
-                      contentStyle={{
-                        backgroundColor: 'var(--bg-secondary)',
-                        border: '1px solid var(--border-color)',
-                        borderRadius: '8px',
-                        color: 'var(--text-primary)'
-                      }}
-                      formatter={(value, name) => [`$${value}`, 'P&L']}
-                      labelFormatter={(value) => `Stock Price: $${value}`}
-                    />
-                    <ReferenceLine y={0} stroke="var(--text-muted)" strokeDasharray="2 2" />
-                    <ReferenceLine x={analysis.currentPrice} stroke="var(--accent-primary)" strokeDasharray="2 2" />
-                    <Line 
-                      type="monotone" 
-                      dataKey="payoff" 
-                      stroke="var(--accent-primary)" 
-                      strokeWidth={3}
-                      dot={false}
-                    />
-                  </LineChart>
-                </ResponsiveContainer>
-              </div>
-            </CardContent>
-          </Card>
+              <svg viewBox={`0 0 ${W} ${H}`} width="100%" height={H} className="block">
+                {/* bg */}
+                <rect x="0" y="0" width={W} height={H} fill="#ffffff" />
 
-          {/* Greeks and Risk Metrics */}
-          <Card className="trading-card">
-            <CardHeader>
-              <CardTitle className="text-foreground">Greeks & Risk Metrics</CardTitle>
-              <CardDescription>Sensitivity analysis for your position</CardDescription>
-            </CardHeader>
-            <CardContent>
-              <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
-                <div className="text-center p-3 rounded-lg bg-secondary/30">
-                  <div className="text-sm text-muted-foreground">Delta</div>
-                  <div className="text-lg font-semibold text-foreground">0.65</div>
-                </div>
-                <div className="text-center p-3 rounded-lg bg-secondary/30">
-                  <div className="text-sm text-muted-foreground">Gamma</div>
-                  <div className="text-lg font-semibold text-foreground">0.08</div>
-                </div>
-                <div className="text-center p-3 rounded-lg bg-secondary/30">
-                  <div className="text-sm text-muted-foreground">Theta</div>
-                  <div className="text-lg font-semibold text-foreground">-0.12</div>
-                </div>
-                <div className="text-center p-3 rounded-lg bg-secondary/30">
-                  <div className="text-sm text-muted-foreground">Vega</div>
-                  <div className="text-lg font-semibold text-foreground">0.23</div>
-                </div>
-              </div>
+                {/* gridlines + tick labels */}
+                {xTicksVals.map((v, i) => (
+                  <g key={`x-${i}`}>
+                    <line x1={xTo(v)} y1={PAD_T} x2={xTo(v)} y2={H - PAD_B} stroke="#e5e7eb" />
+                    <text x={xTo(v)} y={H - PAD_B + 20} textAnchor="middle" fontSize="11" fill="#374151">
+                      ${v.toFixed(v < 10 ? 2 : 0)}
+                    </text>
+                  </g>
+                ))}
+                {yTicksVals.map((v, i) => (
+                  <g key={`y-${i}`}>
+                    <line x1={PAD_L} y1={yTo(v)} x2={W - PAD_R} y2={yTo(v)} stroke="#e5e7eb" />
+                    <text x={PAD_L - 8} y={yTo(v) + 4} textAnchor="end" fontSize="11" fill="#374151">
+                      ${money2(v)}
+                    </text>
+                  </g>
+                ))}
+
+                {/* axes */}
+                <line x1={PAD_L} y1={H - PAD_B} x2={W - PAD_R} y2={H - PAD_B} stroke="#9ca3af" />
+                <line x1={PAD_L} y1={PAD_T} x2={PAD_L} y2={H - PAD_B} stroke="#9ca3af" />
+
+                {/* zero P/L */}
+                <line x1={PAD_L} y1={yTo(0)} x2={W - PAD_R} y2={yTo(0)} stroke="#d1d5db" strokeDasharray="4 4" />
+
+                {/* payoff path */}
+                <path d={pathD} fill="none" stroke="#0ea5e9" strokeWidth={2.5} />
+
+                {/* data markers — scale with xStep */}
+                {points.xs.map((x, i) => (i % markerEvery === 0) && (
+                  <circle key={i} cx={xTo(x)} cy={yTo(points.ys[i])} r={2.2} fill="#0284c7" />
+                ))}
+
+                {/* current price marker */}
+                <line
+                  x1={xTo(price)} y1={PAD_T} x2={xTo(price)} y2={H - PAD_B}
+                  stroke="#0ea5e9" strokeDasharray="6 4" strokeWidth={1.5}
+                />
+                <text x={xTo(price) + 6} y={PAD_T + 14} fontSize="11" fill="#0ea5e9">
+                  Price ${price.toFixed(2)}
+                </text>
+
+                {/* breakeven marker (if any) */}
+                {points.breakeven != null && (
+                  <>
+                    <line
+                      x1={xTo(points.breakeven)} y1={PAD_T}
+                      x2={xTo(points.breakeven)} y2={H - PAD_B}
+                      stroke="#34d399" strokeDasharray="2 3" strokeWidth={1.5}
+                    />
+                    <text x={xTo(points.breakeven) + 6} y={PAD_T + 28} fontSize="11" fill="#059669">
+                      Breakeven ${Number(points.breakeven).toFixed(2)}
+                    </text>
+                  </>
+                )}
+
+                {/* hover capture area */}
+                <rect
+                  x={PAD_L} y={PAD_T} width={W - PAD_L - PAD_R} height={H - PAD_T - PAD_B}
+                  fill="transparent"
+                  onMouseMove={(e) => {
+                    const bbox = (e.target as SVGRectElement).getBoundingClientRect();
+                    const mx = e.clientX - bbox.left;
+                    const rx = mx - PAD_L;
+                    const frac = clamp(rx / (W - PAD_L - PAD_R), 0, 1);
+                    const s = minP + frac * (maxP - minP);
+                    // nearest idx
+                    let idx = 0, best = Infinity;
+                    for (let i = 0; i < points.xs.length; i++) {
+                      const d = Math.abs(points.xs[i] - s);
+                      if (d < best) { best = d; idx = i; }
+                    }
+                    setHover({ s: points.xs[idx], pl: points.ys[idx] });
+                  }}
+                  onMouseLeave={() => setHover(null)}
+                />
+
+                {/* hover tooltip */}
+                {hover && (
+                  <>
+                    <line
+                      x1={xTo(hover.s)} y1={PAD_T} x2={xTo(hover.s)} y2={H - PAD_B}
+                      stroke="#94a3b8" strokeDasharray="4 4"
+                    />
+                    <circle cx={xTo(hover.s)} cy={yTo(hover.pl)} r={3.4} fill="#0ea5e9" />
+                    <g transform={`translate(${Math.min(xTo(hover.s) + 10, W - PAD_R - 150)}, ${PAD_T + 10})`}>
+                      <rect width="145" height="44" rx="6" fill="#111827" opacity="0.9" />
+                      <text x="10" y="18" fontSize="12" fill="#f9fafb">S: ${hover.s.toFixed(2)}</text>
+                      <text x="10" y="34" fontSize="12" fill="#f9fafb">P/L: ${money2(hover.pl)}</text>
+                    </g>
+                  </>
+                )}
+              </svg>
             </CardContent>
           </Card>
         </div>

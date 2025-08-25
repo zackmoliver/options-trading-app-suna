@@ -1,0 +1,47 @@
+seed: 42
+data:
+  prices_path: data/prices.parquet
+  universe_list_file: data/universe.txt
+  start: "2018-01-01"
+  end:   "2025-08-01"
+
+labels:
+  horizon_days: 5
+  label: "fwd_ret_5d"
+
+features:
+  returns_windows: [3,5,10,20]
+  vol_windows: [10,20]
+  rsi_windows: [14]
+  ema_windows: [10,20,50]
+  bb_window: 20
+  bb_k: 2.0
+  shift_bars: 1
+
+cv:
+  n_splits: 5
+  purge_days: 5
+  embargo_days: 5
+
+execution:
+  trade_at: "next_open"
+  commission_bps: 1.0
+  slippage_bps: 2.0
+
+risk:
+  max_gross_exposure: 1.0
+  max_position_weight: 0.05
+
+model:
+  params:
+    objective: "regression"
+    metric: "rmse"
+    num_leaves: 63
+    learning_rate: 0.05
+    subsample: 0.8
+    colsample_bytree: 0.8
+    n_estimators: 500
+
+reports:
+  out_dir: runs
+  tag: "baseline"

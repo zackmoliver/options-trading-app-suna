@@ -7,20 +7,18 @@ import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { Badge } from '@/components/ui/badge';
-import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
-import { Switch } from '@/components/ui/switch';
 import { 
   Layers, 
   Plus, 
   Minus, 
   Save, 
   Play,
-  Settings,
   TrendingUp,
   AlertTriangle,
   Target,
   DollarSign
 } from 'lucide-react';
+import { invoke } from '@tauri-apps/api/core';
 
 interface StrategyLeg {
   id: string;
@@ -37,7 +35,7 @@ interface Strategy {
   symbol: string;
   legs: StrategyLeg[];
   maxRisk: number;
-  maxReward: number;
+  maxReward: number | 'Unlimited';
   breakevens: number[];
 }
 
@@ -146,11 +144,8 @@ export default function StrategyBuilder() {
 
     currentStrategy.legs.forEach(leg => {
       const cost = leg.premium * leg.quantity * 100;
-      if (leg.action === 'buy') {
-        totalCost += cost;
-      } else {
-        totalCredit += cost;
-      }
+      if (leg.action === 'buy') totalCost += cost;
+      else totalCredit += cost;
     });
 
     const netDebit = totalCost - totalCredit;
@@ -159,7 +154,7 @@ export default function StrategyBuilder() {
       totalCost,
       totalCredit,
       maxRisk: netDebit > 0 ? netDebit : 0,
-      maxReward: netDebit < 0 ? Math.abs(netDebit) : 'Unlimited'
+      maxReward: netDebit < 0 ? Math.abs(netDebit) : ('Unlimited' as const)
     };
   };
 
@@ -174,7 +169,19 @@ export default function StrategyBuilder() {
           <p className="text-muted-foreground">Build and customize complex options strategies</p>
         </div>
         <div className="flex items-center gap-2">
-          <Button variant="outline" className="gap-2">
+          <Button
+            variant="outline"
+            className="gap-2"
+            onClick={async () => {
+              try {
+                await invoke('save_strategy', { strategy: currentStrategy });
+                alert('Strategy saved.');
+              } catch (e) {
+                console.error(e);
+                alert('Failed to save strategy.');
+              }
+            }}
+          >
             <Save className="w-4 h-4" />
             Save Strategy
           </Button>
@@ -189,7 +196,7 @@ export default function StrategyBuilder() {
         {/* Strategy Configuration */}
         <div className="lg:col-span-1 space-y-6">
           {/* Basic Settings */}
-          <Card className="trading-card">
+          <Card className="trading-card overflow-visible">
             <CardHeader>
               <CardTitle className="text-foreground">Strategy Settings</CardTitle>
               <CardDescription>Configure basic strategy parameters</CardDescription>
@@ -217,14 +224,18 @@ export default function StrategyBuilder() {
 
               <div className="space-y-2">
                 <Label htmlFor="template">Load Template</Label>
-                <Select value={selectedTemplate} onValueChange={(value) => {
-                  setSelectedTemplate(value);
-                  loadTemplate(value);
-                }}>
+                <Select
+                  value={selectedTemplate}
+                  onValueChange={(value) => {
+                    setSelectedTemplate(value);
+                    loadTemplate(value);
+                  }}
+                >
                   <SelectTrigger className="trading-input">
                     <SelectValue placeholder="Choose a template..." />
                   </SelectTrigger>
-                  <SelectContent>
+                  {/* Portal + high z-index so it doesn't get hidden */}
+                  <SelectContent className="z-[1000]" position="popper">
                     {predefinedStrategies.map((strategy) => (
                       <SelectItem key={strategy.name} value={strategy.name}>
                         {strategy.name}
@@ -237,7 +248,7 @@ export default function StrategyBuilder() {
           </Card>
 
           {/* Add New Leg */}
-          <Card className="trading-card">
+          <Card className="trading-card overflow-visible">
             <CardHeader>
               <CardTitle className="text-foreground">Add Option Leg</CardTitle>
               <CardDescription>Configure a new option leg for your strategy</CardDescription>
@@ -246,11 +257,14 @@ export default function StrategyBuilder() {
               <div className="grid grid-cols-2 gap-2">
                 <div className="space-y-2">
                   <Label>Type</Label>
-                  <Select value={newLeg.type} onValueChange={(value) => setNewLeg(prev => ({...prev, type: value as 'call' | 'put'}))}>
+                  <Select
+                    value={newLeg.type}
+                    onValueChange={(value) => setNewLeg(prev => ({...prev, type: value as 'call' | 'put'}))}
+                  >
                     <SelectTrigger className="trading-input">
                       <SelectValue />
                     </SelectTrigger>
-                    <SelectContent>
+                    <SelectContent className="z-[1000]" position="popper">
                       <SelectItem value="call">Call</SelectItem>
                       <SelectItem value="put">Put</SelectItem>
                     </SelectContent>
@@ -258,11 +272,14 @@ export default function StrategyBuilder() {
                 </div>
                 <div className="space-y-2">
                   <Label>Action</Label>
-                  <Select value={newLeg.action} onValueChange={(value) => setNewLeg(prev => ({...prev, action: value as 'buy' | 'sell'}))}>
+                  <Select
+                    value={newLeg.action}
+                    onValueChange={(value) => setNewLeg(prev => ({...prev, action: value as 'buy' | 'sell'}))}
+                  >
                     <SelectTrigger className="trading-input">
                       <SelectValue />
                     </SelectTrigger>
-                    <SelectContent>
+                    <SelectContent className="z-[1000]" position="popper">
                       <SelectItem value="buy">Buy</SelectItem>
                       <SelectItem value="sell">Sell</SelectItem>
                     </SelectContent>
@@ -452,8 +469,11 @@ export default function StrategyBuilder() {
             <CardContent>
               <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                 {predefinedStrategies.map((strategy) => (
-                  <div key={strategy.name} className="p-4 rounded-lg border border-border hover:bg-secondary/30 transition-colors cursor-pointer"
-                       onClick={() => loadTemplate(strategy.name)}>
+                  <div
+                    key={strategy.name}
+                    className="p-4 rounded-lg border border-border hover:bg-secondary/30 transition-colors cursor-pointer"
+                    onClick={() => loadTemplate(strategy.name)}
+                  >
                     <div className="font-semibold text-foreground mb-1">{strategy.name}</div>
                     <div className="text-sm text-muted-foreground mb-2">{strategy.description}</div>
                     <div className="flex items-center gap-2">

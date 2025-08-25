@@ -1,0 +1,7 @@
+"use client";
+import { invoke } from "@tauri-apps/api/core"; // v2
+async function ping() {
+  const res = await invoke<string>("ping");
+  alert(res); // should show "pong"
+}
+// <button onClick={ping}>Ping Rust</button>
